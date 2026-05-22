@@ -1,4 +1,3 @@
-from modules.azcli import AzCli
 from modules.core import get_auth_headers, rate_limiter
 from modules.display import DisplayManager
 import requests
@@ -13,7 +12,10 @@ def _get_tokens_json(client, query: str):
     base = f"https://vssps.dev.azure.com/{match.group(1)}"
     url = f"{base}/_apis/Token/SessionTokens{query}"
     headers = get_auth_headers(pat_token=getattr(client, "pat_token", None))
-    resp = rate_limiter.with_retry(requests.get)(url, headers=headers, timeout=30)
+    if hasattr(client, "request"):
+        resp = client.request("GET", url, headers=headers)
+    else:
+        resp = rate_limiter.with_retry(requests.get)(url, headers=headers, timeout=30)
     if resp.status_code != 200:
         print(f"[-] INFO: Status {resp.status_code}: {resp.text[:200]}")
         return None
@@ -31,7 +33,7 @@ class Admin:
         if not user:
             print("[-] ERROR: User is required")
             return
-        print(f"\n[*] INFO: Add User")
+        print("\n[*] INFO: Add User")
         print(f"[*] INFO: User: {user}")
         try:
             user_descriptor = self.client.get_user_descriptor(user)
@@ -46,7 +48,7 @@ class Admin:
         if not user:
             print("[-] ERROR: User is required")
             return
-        print(f"\n[*] INFO: Add Build Admin")
+        print("\n[*] INFO: Add Build Admin")
         print(f"[*] INFO: User: {user}")
         print(f"[*] INFO: Project: {project}")
         try:
@@ -62,7 +64,7 @@ class Admin:
         if not user:
             print("[-] ERROR: User is required")
             return
-        print(f"\n[*] INFO: Add Project Admin")
+        print("\n[*] INFO: Add Project Admin")
         print(f"[*] INFO: User: {user}")
         print(f"[*] INFO: Project: {project}")
         try:
@@ -78,7 +80,7 @@ class Admin:
         if not user:
             print("[-] ERROR: User is required")
             return
-        print(f"\n[*] INFO: Add Collection Admin")
+        print("\n[*] INFO: Add Collection Admin")
         print(f"[*] INFO: User: {user}")
         try:
             user_descriptor = self.client.get_user_descriptor(user)
@@ -93,7 +95,7 @@ class Admin:
         if not user:
             print("[-] ERROR: User is required")
             return
-        print(f"\n[*] INFO: Remove Build Admin")
+        print("\n[*] INFO: Remove Build Admin")
         print(f"[*] INFO: User: {user}")
         print(f"[*] INFO: Project: {project}")
         try:
@@ -109,7 +111,7 @@ class Admin:
         if not user:
             print("[-] ERROR: User is required")
             return
-        print(f"\n[*] INFO: Remove Project Admin")
+        print("\n[*] INFO: Remove Project Admin")
         print(f"[*] INFO: User: {user}")
         print(f"[*] INFO: Project: {project}")
         try:
@@ -125,7 +127,7 @@ class Admin:
         if not user:
             print("[-] ERROR: User is required")
             return
-        print(f"\n[*] INFO: Remove Collection Admin")
+        print("\n[*] INFO: Remove Collection Admin")
         print(f"[*] INFO: User: {user}")
         try:
             user_descriptor = self.client.get_user_descriptor(user)
@@ -144,9 +146,13 @@ class Admin:
         if result:
             print(f"[+] SUCCESS: User {user} added to organization")
 
-            response = input(
-                "\n[*] Do you want to add this user to Project Administrators groups across all projects? (y/n): "
-            )
+            import sys
+            if "-y" in sys.argv or "--yes" in sys.argv:
+                response = "y"
+            else:
+                response = input(
+                    "\n[*] Do you want to add this user to Project Administrators groups across all projects? (y/n): "
+                )
             if response.lower() == "y":
                 self._add_to_all_project_administrators(user)
 
@@ -402,6 +408,10 @@ def _list_tokens(
         print(f"\n[*] INFO: Listing {title}")
         if user:
             print(f"[*] INFO: Target user: {user}")
+            print(
+                "[!] WARNING: The SessionTokens API only retrieves tokens for the current authenticated session.\n"
+                "[!] It cannot retrieve tokens for other users."
+            )
 
         data = _get_tokens_json(client, query)
         items = []
@@ -433,7 +443,7 @@ def _list_tokens(
 def list_pats(client, user: str = None, **kwargs):
     _list_tokens(
         client,
-        "?api-version=7.0-preview.1",
+        "?api-version=7.1-preview.1",
         "pat",
         ["PAT ID", "Name", "Scope", "Valid Until"],
         "Personal Access Tokens",
@@ -444,7 +454,7 @@ def list_pats(client, user: str = None, **kwargs):
 def list_ssh_keys(client, user: str = None, **kwargs):
     _list_tokens(
         client,
-        "?isPublic=true&includePublicData=true&api-version=7.0-preview.1",
+        "?isPublic=true&includePublicData=true&api-version=7.1-preview.1",
         "sshkey",
         ["SSH Key ID", "Name", "Scope", "Valid Until", "Fingerprint"],
         "SSH Keys",

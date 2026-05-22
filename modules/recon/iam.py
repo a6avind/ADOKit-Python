@@ -1,8 +1,6 @@
 import json
 import re
-import base64
 import requests
-from modules.azcli import AzCli
 from modules.core import get_auth_headers, rate_limiter
 
 
@@ -24,7 +22,29 @@ class IAM:
         for item in data:
             row_values = []
             for col in columns:
-                value = str(item.get(col.lower().replace(" ", "_"), ""))
+                value = ""
+                if isinstance(item, dict):
+                    if col in item:
+                        value = str(item[col])
+                    else:
+                        col_lower = col.lower()
+                        for k, v in item.items():
+                            if k.lower() == col_lower:
+                                value = str(v)
+                                break
+                        if not value:
+                            col_snake = col_lower.replace(" ", "_")
+                            for k, v in item.items():
+                                if k.lower().replace(" ", "_") == col_snake:
+                                    value = str(v)
+                                    break
+                        if not value:
+                            col_clean = col_lower.replace(" ", "").replace("_", "")
+                            for k, v in item.items():
+                                k_clean = k.lower().replace(" ", "").replace("_", "")
+                                if k_clean == col_clean:
+                                    value = str(v)
+                                    break
                 if len(value) > 50:
                     value = value[:47] + "..."
                 row_values.append(f"{value:<{max(20, len(col))}}")
@@ -175,9 +195,14 @@ class IAM:
             azure_token = self.client.get_access_token() if not pat_token else None
             headers = get_auth_headers(pat_token=pat_token, azure_token=azure_token)
 
-            response = rate_limiter.with_retry(requests.get)(
-                self.client.org_url, headers=headers, timeout=30
-            )
+            if hasattr(self.client, "request"):
+                response = self.client.request(
+                    "GET", self.client.org_url, headers=headers
+                )
+            else:
+                response = rate_limiter.with_retry(requests.get)(
+                    self.client.org_url, headers=headers, timeout=30
+                )
 
             if response.status_code == 200:
                 user_data = response.headers.get("X-Vss-Userdata", "")
@@ -222,7 +247,7 @@ class IAM:
                         except Exception:
                             print(f"\tAzure DevOps Response: {response.text[:200]}...")
                 else:
-                    print(f"[-] ERROR: Authentication failed (HTTP 401)")
+                    print("[-] ERROR: Authentication failed (HTTP 401)")
                     try:
                         error_data = json.loads(response.text)
                         if "message" in error_data:

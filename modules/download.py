@@ -1,9 +1,7 @@
 import os
-import shutil
-import threading
-import time
-import base64
 import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from modules.azcli import AzCli
 
@@ -13,14 +11,15 @@ class DownloadManager:
         self.base_dir = base_dir
         self.org_name = org_name
         self.session_dir = None
-        self._download_timestamp = None
+        self._download_timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        self._log_lock = threading.Lock()
         self._create_structure()
 
     def _create_structure(self):
         try:
             if not os.path.exists(self.base_dir):
                 os.makedirs(self.base_dir)
-            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            timestamp = self._get_timestamp()
 
             if self.org_name:
                 if "dev.azure.com" in self.org_name:
@@ -54,18 +53,29 @@ class DownloadManager:
         if file_type not in self.dirs:
             file_type = "temp"
         if not filename:
-            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            timestamp = self._get_timestamp()
             filename = f"download_{timestamp}"
 
         dir_path = self.dirs[file_type]
         if not os.path.exists(dir_path):
             os.makedirs(dir_path, exist_ok=True)
 
-        return os.path.join(dir_path, filename)
+        target_path = os.path.join(dir_path, filename)
+        abs_session_dir = os.path.abspath(self.session_dir)
+        abs_target_path = os.path.abspath(target_path)
+        if not abs_target_path.startswith(abs_session_dir + os.sep) and abs_target_path != abs_session_dir:
+            raise ValueError(f"Path traversal detected: {filename} tries to escape session directory.")
+
+        return abs_target_path
 
     def save_file(self, content, filename, file_type="temp", encoding="utf-8"):
         try:
             file_path = self.get_download_path(file_type, filename)
+            abs_session_dir = os.path.abspath(self.session_dir)
+            abs_file_path = os.path.abspath(file_path)
+            if not abs_file_path.startswith(abs_session_dir + os.sep) and abs_file_path != abs_session_dir:
+                raise ValueError(f"Path traversal detected: {filename} tries to escape session directory.")
+
             if isinstance(content, str):
                 with open(file_path, "w", encoding=encoding) as f:
                     f.write(content)
@@ -217,16 +227,23 @@ class DownloadManager:
             log_file = os.path.join(self.session_dir, "download_log.txt")
             repo_name = downloaded_filename.split("_")[0]
             local_path = os.path.join(self.dirs["files"], downloaded_filename)
-            with open(log_file, "a", encoding="utf-8") as f:
-                f.write(f"{repo_name}/{original_path} -> {local_path}\n")
+            with self._log_lock:
+                with open(log_file, "a", encoding="utf-8") as f:
+                    f.write(f"{repo_name}/{original_path} -> {local_path}\n")
         except Exception as e:
             print(f"[-] WARNING: Could not write to log file: {e}")
 
     def download_file(
-        self, url: str, project: str, repo_id: str, path: str, credential: str
+        self,
+        url: str,
+        project: str,
+        repo_id: str,
+        path: str,
+        credential: str,
+        client=None,
     ):
         try:
-            client = AzCli(url, pat_token=credential)
+            client = client or AzCli(url, pat_token=credential)
             content = client.get_item_text(project, repo_id, path)
             if content:
                 timestamp = self._get_timestamp()
@@ -241,61 +258,56 @@ class DownloadManager:
         return False
 
     def download_parallel(
-        self, credential: str, url: str, files_list: list, max_threads: int = 5
+        self,
+        credential: str,
+        url: str,
+        files_list: list,
+        max_threads: int = 5,
+        client=None,
     ):
         if not files_list:
             return
 
         print(f"[*] INFO: Starting parallel download of {len(files_list)} files...")
+        client = client or AzCli(url, pat_token=credential)
+        repo_cache = {}
 
         def download_worker(file_info):
             try:
                 project = file_info.get("project", {}).get("name", "Unknown")
                 repo_name = file_info.get("repository", {}).get("name", "Unknown")
+                repo_id = file_info.get("repository", {}).get("id")
                 path = file_info.get("path", "")
 
                 if project == "Unknown" or repo_name == "Unknown" or not path:
                     return False
 
-                client = AzCli(url, pat_token=credential)
-                repos = client._list_repos(project=project)
-                repo_id = None
-                for repo in repos:
-                    if repo.get("name") == repo_name:
-                        repo_id = repo.get("id")
-                        break
+                cache_key = (project.lower(), repo_name.lower())
+                if not repo_id:
+                    repo_id = repo_cache.get(cache_key)
+                if not repo_id and hasattr(client, "resolve_repo_id"):
+                    repo_id = client.resolve_repo_id(project, repo_name)
+                if not repo_id:
+                    repos = client._list_repos(project=project)
+                    for repo in repos:
+                        if repo.get("name") == repo_name:
+                            repo_id = repo.get("id")
+                            break
 
                 if not repo_id:
                     return False
+                repo_cache[cache_key] = repo_id
 
-                if self.download_file(url, project, repo_id, path, credential):
+                if self.download_file(url, project, repo_id, path, credential, client):
                     return True
             except Exception as e:
                 print(f"[-] ERROR: Failed to download file: {e}")
             return False
 
-        threads = []
-        results = []
-        for file_info in files_list:
-            if len(threads) >= max_threads:
-                for thread in threads[:]:
-                    if not thread.is_alive():
-                        threads.remove(thread)
-                        break
-                else:
-                    time.sleep(0.1)
-                    continue
+        with ThreadPoolExecutor(max_workers=max_threads) as executor:
+            results = list(executor.map(download_worker, files_list))
 
-            thread = threading.Thread(
-                target=lambda f=file_info: results.append(download_worker(f))
-            )
-            thread.start()
-            threads.append(thread)
-
-        for thread in threads:
-            thread.join()
-
-        successful_downloads = sum(results)
+        successful_downloads = sum(1 for r in results if r)
         print(
             f"[+] INFO: Successfully downloaded {successful_downloads}/{len(files_list)} files"
         )

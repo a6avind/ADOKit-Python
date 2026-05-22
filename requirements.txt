@@ -1,5 +1,5 @@
-requests
-azure-devops
-azure-identity
-msrest
-PyYAML
+requests>=2.31.0
+azure-devops>=7.1.0b4
+azure-identity>=1.17.0
+msrest>=0.7.1
+PyYAML>=6.0.1

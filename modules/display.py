@@ -1,6 +1,4 @@
-import json
 import textwrap
-from datetime import datetime
 
 
 class DisplayManager:
@@ -25,6 +23,26 @@ class DisplayManager:
         return text_str[: width - len(suffix)] + suffix
 
     @staticmethod
+    def _get_column_value(item, col):
+        if not isinstance(item, dict):
+            return ""
+        if col in item:
+            return str(item[col])
+        for k, v in item.items():
+            if k.lower() == col.lower():
+                return str(v)
+        col_snake = col.lower().replace(" ", "_")
+        for k, v in item.items():
+            if k.lower().replace(" ", "_") == col_snake:
+                return str(v)
+        col_clean = col.lower().replace(" ", "").replace("_", "")
+        for k, v in item.items():
+            k_clean = k.lower().replace(" ", "").replace("_", "")
+            if k_clean == col_clean:
+                return str(v)
+        return ""
+
+    @staticmethod
     def display_table(data, columns, title="Data", max_width=50):
         if isinstance(data, dict) and "value" in data:
             items = data["value"]
@@ -44,7 +62,7 @@ class DisplayManager:
         for item in items:
             if isinstance(item, dict):
                 for col in columns:
-                    value = str(item.get(col.lower().replace(" ", ""), ""))
+                    value = DisplayManager._get_column_value(item, col)
                     col_widths[col] = min(
                         max_width, max(col_widths[col], len(value), len(col))
                     )
@@ -64,7 +82,7 @@ class DisplayManager:
 
             row_parts = []
             for col in columns:
-                value = str(item.get(col.lower().replace(" ", ""), ""))
+                value = DisplayManager._get_column_value(item, col)
                 if not value or value == "None":
                     value = "N/A"
                 width = col_widths[col]
@@ -136,7 +154,8 @@ class DisplayManager:
                 for group in sorted(data["groups"]):
                     print(f"  - group: {group}")
                 print("  Variables:")
-                print(f"\t{", ".join([f"${var}" for var in data["variables"]])}")
+                variables = ", ".join([f"${var}" for var in data["variables"]])
+                print(f"\t{variables}")
 
     @staticmethod
     def display_sf(sf_data, project=None):
@@ -155,7 +174,7 @@ class DisplayManager:
                 continue
 
             sf_name = sf.get("name", "")
-            sf_project = sf.get("project", "")
+            sf_project = sf.get("projectName", sf.get("project", ""))
             sf_size = sf.get("size", 0)
             sf_created = sf.get("createdOn", "")
 

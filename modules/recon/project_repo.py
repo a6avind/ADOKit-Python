@@ -1,5 +1,4 @@
 from modules.core import DataObject
-from modules.azcli import AzCli
 
 
 class ProjectRepo:
@@ -26,7 +25,7 @@ class ProjectRepo:
                     continue
                 normalized.append(DataObject(p, "Project"))
             return normalized
-        except Exception as ex:
+        except Exception:
             return []
 
     def list_repos(self, project: str = None, search: str = ""):

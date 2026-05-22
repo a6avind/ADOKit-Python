@@ -1,7 +1,7 @@
 import sys
-import os
 import base64
 import time
+from email.utils import parsedate_to_datetime
 from typing import Any, Dict
 from functools import wraps
 from datetime import datetime
@@ -60,8 +60,8 @@ class RateLimiter:
                     if hasattr(response, "status_code"):
                         if response.status_code == 429:
                             if retries < self.max_retries:
-                                retry_after = int(
-                                    response.headers.get("Retry-After", backoff)
+                                retry_after = self._parse_retry_after(
+                                    response.headers.get("Retry-After"), backoff
                                 )
                                 print(
                                     f"[*] Rate limit hit (429), retrying in {retry_after}s... (attempt {retries + 1}/{self.max_retries})"
@@ -94,6 +94,7 @@ class RateLimiter:
                     return response
 
                 except Exception as e:
+                    print(f"[-] ERROR: {e}")
                     if retries < self.max_retries:
                         print(
                             f"[*] Request failed: {e}, retrying in {backoff}s... (attempt {retries + 1}/{self.max_retries})"
@@ -109,6 +110,22 @@ class RateLimiter:
 
         return wrapper
 
+    @staticmethod
+    def _parse_retry_after(value, fallback):
+        if not value:
+            return fallback
+        try:
+            return max(0, int(value))
+        except (TypeError, ValueError):
+            try:
+                retry_at = parsedate_to_datetime(value)
+                return max(
+                    0,
+                    int((retry_at - datetime.now(retry_at.tzinfo)).total_seconds()),
+                )
+            except (TypeError, ValueError, AttributeError):
+                return fallback
+
 
 rate_limiter = RateLimiter()
 
@@ -120,11 +137,7 @@ class Logger:
 
         if not log_file:
             log_file = f"adokit_log_{timestamp}.txt"
-            from modules.download import get_download_manager
-
-            download_manager = get_download_manager(org_name)
-            if download_manager and download_manager.session_dir:
-                log_file = os.path.join(download_manager.session_dir, log_file)
+            # Removed circular dependency to download manager
 
         self.log_file = log_file
         self.session_timestamp = now.strftime("%Y-%m-%d %H:%M:%S")
@@ -180,44 +193,13 @@ class Logger:
         print(f"[*] Log saved to: {self.log_file}")
 
 
+_logger_instance = None
+
+
 def get_logger():
-    return Logger()
+    return _logger_instance
 
 
-try:
-    from azure.devops.connection import Connection
-    from azure.devops.v7_0.core.core_client import CoreClient
-    from azure.devops.v7_0.git.git_client import GitClient
-    from azure.devops.v7_0.identity.identity_client import IdentityClient
-    from azure.devops.v7_0.member_entitlement_management.member_entitlement_management_client import (
-        MemberEntitlementManagementClient,
-    )
-    from azure.devops.v7_0.member_entitlement_management.models import (
-        UserEntitlement,
-        AccessLevel,
-        UserEntitlementOperationReference,
-        UserEntitlementOperationResult,
-    )
-    from azure.devops.v7_0.work_item_tracking.work_item_tracking_client import (
-        WorkItemTrackingClient,
-    )
-    from azure.devops.v7_0.pipelines.pipelines_client import PipelinesClient
-    from azure.devops.v7_0.service_endpoint.service_endpoint_client import (
-        ServiceEndpointClient,
-    )
-    from azure.devops.v7_0.wiki.wiki_client import WikiClient
-    from azure.devops.v7_0.work.work_client import WorkClient
-    from azure.devops.v7_1.core.core_client import CoreClient as TeamCoreClient
-    from azure.devops.v7_0.identity.models import Identity
-    from azure.devops.v7_0.graph.graph_client import GraphClient
-    from azure.devops.v7_0.graph.models import GraphGroup, GraphUser, GraphMembership
-    from azure.devops.v7_0.git.models import GitRepositoryCreateOptions
-    from azure.devops.v7_0.pipelines.models import (
-        CreatePipelineParameters,
-        RunPipelineParameters,
-    )
-    from azure.identity import DefaultAzureCredential, ClientSecretCredential
-    from azure.core.credentials import AccessToken
-except ImportError as e:
-    print(f"[-] ERROR: {e}")
-    pass
+def set_logger(logger):
+    global _logger_instance
+    _logger_instance = logger

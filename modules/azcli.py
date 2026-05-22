@@ -1,48 +1,49 @@
-import base64
 import requests
+from urllib.parse import quote, urlencode
 from typing import Any, Dict, List, Optional
-from msrest.authentication import BasicAuthentication
+from msrest.authentication import BasicAuthentication, BasicTokenAuthentication
 from azure.devops.connection import Connection
-from azure.devops.v7_0.core.core_client import CoreClient
-from azure.devops.v7_0.git.git_client import GitClient
-from azure.devops.v7_0.identity.identity_client import IdentityClient
-from azure.devops.v7_0.member_entitlement_management.member_entitlement_management_client import (
-    MemberEntitlementManagementClient,
-)
 from azure.devops.v7_0.member_entitlement_management.models import (
     UserEntitlement,
     AccessLevel,
-    UserEntitlementOperationReference,
-    UserEntitlementOperationResult,
 )
-from azure.devops.v7_0.work_item_tracking.work_item_tracking_client import (
-    WorkItemTrackingClient,
-)
-from azure.devops.v7_0.pipelines.pipelines_client import PipelinesClient
-from azure.devops.v7_0.service_endpoint.service_endpoint_client import (
-    ServiceEndpointClient,
-)
-from azure.devops.v7_0.wiki.wiki_client import WikiClient
-from azure.devops.v7_0.work.work_client import WorkClient
-from azure.devops.v7_1.core.core_client import CoreClient as TeamCoreClient
+from azure.devops.v7_0.git.models import GitQueryCommitsCriteria
 from azure.devops.v7_0.identity.models import Identity
-from azure.devops.v7_0.graph.graph_client import GraphClient
-from azure.devops.v7_0.graph.models import GraphGroup, GraphUser, GraphMembership
 from azure.identity import DefaultAzureCredential
-from azure.core.credentials import AccessToken
 from modules.core import get_auth_headers, rate_limiter
+import msrest.service_client
+msrest.service_client.ServiceClient.send = rate_limiter.with_retry(msrest.service_client.ServiceClient.send)
 
 
 class AzCli:
 
-    def __init__(self, org_url: str, pat_token: Optional[str] = None):
+    def __init__(
+        self,
+        org_url: str,
+        pat_token: Optional[str] = None,
+        proxy: Optional[str] = None,
+    ):
         self.org_url = org_url.rstrip("/")
+        self.url = self.org_url
         self.pat_token = pat_token
+        self.proxy = proxy
+        self.proxies = {"http": proxy, "https": proxy} if proxy else None
+        self._repo_id_cache = {}
+        self._user_descriptor_cache = {}
+        self.session = requests.Session()
+        if self.proxies:
+            self.session.proxies.update(self.proxies)
 
         if pat_token:
             credentials = BasicAuthentication("", pat_token)
         else:
-            credentials = DefaultAzureCredential()
+            try:
+                azure_cred = DefaultAzureCredential()
+                token = azure_cred.get_token("499b84ac-1321-427f-aa17-267ca6975798/.default").token
+                credentials = BasicTokenAuthentication({"access_token": token})
+            except Exception as e:
+                print(f"[-] WARNING: Azure AD token fetch failed: {e}")
+                credentials = BasicAuthentication("", "")
         self.connection = Connection(base_url=org_url, creds=credentials)
         self.core_client = self.connection.clients.get_core_client()
         self.git_client = self.connection.clients.get_git_client()
@@ -55,15 +56,15 @@ class AzCli:
         self.se_client = self.connection.clients.get_service_endpoint_client()
         self.team_client = self.connection.clients.get_core_client()
         self.graph_client = self.connection.clients.get_graph_client()
-
+ 
     def get_access_token(self, verify_only=False):
         if self.pat_token:
             return self.pat_token if not verify_only else (True, "PAT Token")
-
+ 
         try:
             credential = DefaultAzureCredential()
-            token = credential.get_token("https://vssps.dev.azure.com/.default")
-
+            token = credential.get_token("499b84ac-1321-427f-aa17-267ca6975798/.default")
+ 
             if token and token.token:
                 if verify_only:
                     return True, "Azure AD"
@@ -78,6 +79,69 @@ class AzCli:
                 return False, error_msg
             print(f"[-] ERROR: {error_msg}")
             return None
+
+    def _headers(self):
+        if self.pat_token:
+            return get_auth_headers(pat_token=self.pat_token)
+        azure_token = self.get_access_token()
+        return (
+            get_auth_headers(azure_token=azure_token)
+            if azure_token
+            else get_auth_headers()
+        )
+
+    def request(self, method: str, url: str, **kwargs):
+        kwargs.setdefault("headers", self._headers())
+        kwargs.setdefault("timeout", 30)
+        if self.proxies and "proxies" not in kwargs:
+            kwargs["proxies"] = self.proxies
+        return rate_limiter.with_retry(self.session.request)(method, url, **kwargs)
+
+    def _invoke_impl(
+        self,
+        area: str,
+        resource: str,
+        method: str = "GET",
+        data: Optional[Dict[str, Any]] = None,
+        api_version: str = "7.1",
+        route_parameters: Optional[Dict[str, Any]] = None,
+        query_parameters: Optional[Dict[str, Any]] = None,
+        project: Optional[str] = None,
+    ):
+        route_parameters = route_parameters or {}
+        query_parameters = dict(query_parameters or {})
+
+        if not project and query_parameters.get("project"):
+            project = query_parameters.pop("project")
+
+        resource = resource.strip("/")
+        if route_parameters.get("repositoryId") and resource == "repositories":
+            resource = f"repositories/{route_parameters['repositoryId']}"
+
+        project_part = f"/{quote(str(project), safe='')}" if project else ""
+        api_path = f"_apis/{area}/{resource}" if resource else f"_apis/{area}"
+        url = f"{self.org_url}{project_part}/{api_path}"
+        query_parameters["api-version"] = api_version
+        url = f"{url}?{urlencode(query_parameters)}"
+
+        response = self.request(method, url, json=data if data is not None else None)
+        if response.status_code == 204:
+            return {}
+        if 200 <= response.status_code < 300:
+            if not response.text:
+                return {}
+            content_type = response.headers.get("Content-Type", "")
+            return (
+                response.json()
+                if "json" in content_type.lower()
+                else {"content": response.text}
+            )
+
+        print(
+            f"[-] ERROR: {method} {url} failed with HTTP "
+            f"{response.status_code}: {response.text[:500]}"
+        )
+        return None
 
     def _list_projects(self) -> List[Dict[str, Any]]:
         try:
@@ -99,6 +163,7 @@ class AzCli:
                 for project in projects
             ]
         except Exception as e:
+            print(f"[-] ERROR: {e}")
             return []
 
     def add_user(self, user_email: str, license_type: str) -> bool:
@@ -113,20 +178,19 @@ class AzCli:
                 user_entitlement=user_entitlement
             )
 
-            if (
-                result
-                and hasattr(result, "operation_result")
-                and result.operation_result == UserEntitlementOperationResult.SUCCESS
-            ):
+            if result and getattr(result, "is_success", False):
                 print(
                     f"[+] SUCCESS: User {user_email} added with license {license_type}"
                 )
                 return True
             else:
-                print(f"[-] ERROR: Failed to add user {user_email}")
+                errors = getattr(result, "errors", []) or []
+                reason = errors[0].get("value", "unknown error") if errors else "unknown error"
+                print(f"[-] ERROR: Failed to add user {user_email}: {reason}")
                 return False
 
         except Exception as e:
+            print(f"[-] ERROR: {e}")
             return False
 
     def _list_users(self) -> List[Dict[str, Any]]:
@@ -134,82 +198,145 @@ class AzCli:
             if self.mem_client is None:
                 return []
 
-            user_entitlements = self.mem_client.search_user_entitlements()
+            continuation_token = None
             users = []
+            original_send = self.mem_client._send
+            captured_token = None
 
-            if hasattr(user_entitlements, "members") and user_entitlements.members:
-                for entitlement in user_entitlements.members:
-                    if hasattr(entitlement, "user") and entitlement.user:
-                        users.append(
-                            {
-                                "displayName": entitlement.user.display_name or "",
-                                "principalName": entitlement.user.principal_name or "",
-                                "mailAddress": entitlement.user.principal_name or "",
-                                "subjectKind": entitlement.user.subject_kind or "user",
-                                "descriptor": entitlement.user.descriptor or "",
-                                "accessLevel": {
-                                    "displayName": (
-                                        entitlement.access_level.license_display_name
-                                        if entitlement.access_level
-                                        else ""
-                                    )
-                                },
-                            }
-                        )
+            def wrapped_send(request, headers=None, content=None, **kwargs):
+                nonlocal captured_token
+                response = original_send(request, headers, content, **kwargs)
+                if response and hasattr(response, "headers"):
+                    for k, v in response.headers.items():
+                        if k.lower() == "x-ms-continuationtoken":
+                            captured_token = v
+                            break
+                return response
+
+            self.mem_client._send = wrapped_send
+
+            try:
+                while True:
+                    captured_token = None
+                    user_entitlements = self.mem_client.search_user_entitlements(
+                        continuation_token=continuation_token
+                    )
+                    
+                    if hasattr(user_entitlements, "members") and user_entitlements.members:
+                        for entitlement in user_entitlements.members:
+                            if hasattr(entitlement, "user") and entitlement.user:
+                                users.append(
+                                    {
+                                        "displayName": entitlement.user.display_name or "",
+                                        "principalName": entitlement.user.principal_name or "",
+                                        "mailAddress": entitlement.user.principal_name or "",
+                                        "subjectKind": entitlement.user.subject_kind or "user",
+                                        "descriptor": entitlement.user.descriptor or "",
+                                        "accessLevel": {
+                                            "displayName": (
+                                                entitlement.access_level.license_display_name
+                                                if entitlement.access_level
+                                                else ""
+                                            )
+                                        },
+                                    }
+                                )
+                    
+                    if not captured_token or captured_token == continuation_token:
+                        break
+                    continuation_token = captured_token
+            finally:
+                self.mem_client._send = original_send
 
             return users
 
         except Exception as e:
+            print(f"[-] ERROR: {e}")
             return []
 
     def get_user_descriptor(self, user_email: str) -> Optional[str]:
 
-        users = self._list_users()
         user_email_lower = (user_email or "").lower()
+        if user_email_lower in self._user_descriptor_cache:
+            return self._user_descriptor_cache[user_email_lower]
+
+        users = self._list_users()
         for user in users:
             if (
                 user.get("principalName", "").lower() == user_email_lower
                 or user.get("mailAddress", "").lower() == user_email_lower
             ):
-                return user.get("descriptor")
+                descriptor = user.get("descriptor")
+                self._user_descriptor_cache[user_email_lower] = descriptor
+                return descriptor
         return None
 
     def _list_groups(self, project: Optional[str] = None) -> List[Dict[str, Any]]:
         try:
-            if project:
-                projects = self.core_client.get_projects()
-                project_id = None
-                for proj in projects:
-                    if proj.name == project:
-                        project_id = proj.id
-                        break
-
-                if project_id:
-                    scope_descriptor = self.graph_client.get_descriptor(project_id)
-                    groups_response = self.graph_client.list_groups(
-                        scope_descriptor=scope_descriptor
-                    )
-                else:
-                    print(f"[-] ERROR: Project '{project}' not found")
-                    return []
-            else:
-                groups_response = self.graph_client.list_groups()
-
+            continuation_token = None
             group_list = []
-            if hasattr(groups_response, "graph_groups"):
-                groups = groups_response.graph_groups
-            else:
-                groups = groups_response
+            original_send = self.graph_client._send
+            captured_token = None
 
-            for group in groups:
-                group_list.append(
-                    {
-                        "displayName": group.display_name or "",
-                        "principalName": group.principal_name or "",
-                        "description": group.description or "",
-                        "descriptor": group.descriptor or "",
-                    }
-                )
+            def wrapped_send(request, headers=None, content=None, **kwargs):
+                nonlocal captured_token
+                response = original_send(request, headers, content, **kwargs)
+                if response and hasattr(response, "headers"):
+                    for k, v in response.headers.items():
+                        if k.lower() in ("x-ms-continuationtoken", "continuationtoken"):
+                            captured_token = v
+                            break
+                return response
+
+            self.graph_client._send = wrapped_send
+
+            try:
+                while True:
+                    captured_token = None
+                    if project:
+                        projects = self.core_client.get_projects()
+                        project_id = None
+                        for proj in projects:
+                            if proj.name == project:
+                                project_id = proj.id
+                                break
+
+                        if project_id:
+                            scope_descriptor = self.graph_client.get_descriptor(project_id).value
+                            groups_response = self.graph_client.list_groups(
+                                scope_descriptor=scope_descriptor,
+                                continuation_token=continuation_token
+                            )
+                        else:
+                            print(f"[-] ERROR: Project '{project}' not found")
+                            return []
+                    else:
+                        groups_response = self.graph_client.list_groups(
+                            continuation_token=continuation_token
+                        )
+
+                    if hasattr(groups_response, "graph_groups"):
+                        groups = groups_response.graph_groups
+                    else:
+                        groups = groups_response
+
+                    for group in groups:
+                        group_list.append(
+                            {
+                                "displayName": group.display_name or "",
+                                "principalName": group.principal_name or "",
+                                "description": group.description or "",
+                                "descriptor": group.descriptor or "",
+                            }
+                        )
+
+                    next_token = getattr(groups_response, "continuation_token", None) or captured_token
+                    if not next_token or next_token == continuation_token:
+                        break
+                    continuation_token = next_token
+            finally:
+                self.graph_client._send = original_send
+
             return group_list
         except Exception as e:
             print(f"[-] ERROR: Failed to retrieve groups: {e}")
@@ -231,11 +358,9 @@ class AzCli:
                 try:
                     member_descriptor = membership.member_descriptor
                     headers = get_auth_headers(pat_token=self.pat_token)
-                    url = f"{self.org_url}/_apis/graph/subjects/{member_descriptor}?api-version=7.0"
+                    url = f"{self.org_url}/_apis/graph/subjects/{member_descriptor}?api-version=7.1"
 
-                    response = rate_limiter.with_retry(requests.get)(
-                        url, headers=headers, timeout=10
-                    )
+                    response = self.request("GET", url, headers=headers, timeout=10)
                     if response.status_code == 200:
                         member_data = response.json()
                         member_list.append(
@@ -278,41 +403,33 @@ class AzCli:
     def add_group_membership(
         self, group_descriptor: str, member_descriptor: str
     ) -> bool:
-
         try:
-            result = self.identity_client.add_member_to_group(
-                group_descriptor=group_descriptor, member_descriptor=member_descriptor
+            self.graph_client.add_membership(
+                subject_descriptor=member_descriptor,
+                container_descriptor=group_descriptor,
             )
-
-            if result:
-                print(
-                    f"[+] SUCCESS: Added member {member_descriptor} to group {group_descriptor}"
-                )
-                return True
-            else:
-                print(f"[-] ERROR: Failed to add member to group")
-                return False
+            print(
+                f"[+] SUCCESS: Added member {member_descriptor} to group {group_descriptor}"
+            )
+            return True
         except Exception as e:
+            print(f"[-] ERROR: {e}")
             return False
 
     def remove_group_membership(
         self, group_descriptor: str, member_descriptor: str
     ) -> bool:
-
         try:
-            result = self.identity_client.remove_member_from_group(
-                group_descriptor=group_descriptor, member_descriptor=member_descriptor
+            self.graph_client.remove_membership(
+                subject_descriptor=member_descriptor,
+                container_descriptor=group_descriptor,
             )
-
-            if result:
-                print(
-                    f"[+] SUCCESS: Removed member {member_descriptor} from group {group_descriptor}"
-                )
-                return True
-            else:
-                print(f"[-] ERROR: Failed to remove member from group")
-                return False
+            print(
+                f"[+] SUCCESS: Removed member {member_descriptor} from group {group_descriptor}"
+            )
+            return True
         except Exception as e:
+            print(f"[-] ERROR: {e}")
             return False
 
     def _list_repos(self, project: Optional[str] = None) -> List[Dict[str, Any]]:
@@ -321,9 +438,7 @@ class AzCli:
             if project:
                 repos = self.git_client.get_repositories(project=project)
             else:
-                repos = []
-                for proj in self.core_client.get_projects():
-                    repos.extend(self.git_client.get_repositories(project=proj.name))
+                repos = self.git_client.get_repositories()
 
             result = []
             for repo in repos:
@@ -354,7 +469,26 @@ class AzCli:
                 )
             return result
         except Exception as e:
+            print(f"[-] ERROR: {e}")
             return []
+
+    def resolve_repo_id(self, project: str, repository: str) -> Optional[str]:
+        if not project or not repository:
+            return None
+
+        cache_key = (project.lower(), repository.lower())
+        if cache_key in self._repo_id_cache:
+            return self._repo_id_cache[cache_key]
+
+        for repo in self._list_repos(project=project):
+            if (
+                repo.get("id") == repository
+                or repo.get("name", "").lower() == repository.lower()
+            ):
+                repo_id = repo.get("id")
+                self._repo_id_cache[cache_key] = repo_id
+                return repo_id
+        return None
 
     def list_repo_items(
         self,
@@ -382,6 +516,7 @@ class AzCli:
                 for item in items
             ]
         except Exception as e:
+            print(f"[-] ERROR: {e}")
             return []
 
     def list_repo_commits(
@@ -390,7 +525,10 @@ class AzCli:
 
         try:
             commits = self.git_client.get_commits(
-                repository_id=repo_id, project=project, top=top
+                repository_id=repo_id,
+                search_criteria=GitQueryCommitsCriteria(),
+                project=project,
+                top=top,
             )
 
             return [
@@ -447,17 +585,17 @@ class AzCli:
     def get_blob_text(
         self, project: str, repo_id: str, object_id: str
     ) -> Optional[str]:
-
         try:
-            blob = self.git_client.get_blob(
-                repository_id=repo_id, project=project, sha1=object_id
+            url = (
+                f"{self.org_url}/{quote(str(project), safe='')}/_apis/git/repositories"
+                f"/{repo_id}/blobs/{object_id}"
+                f"?$format=text&api-version=7.1"
             )
-            if blob and blob.url:
-                response = rate_limiter.with_retry(requests.get)(
-                    blob.url, auth=("", self.pat_token), timeout=30
-                )
-                if response.status_code == 200:
-                    return response.text
+            headers = self._headers()
+            headers["Accept"] = "text/plain"
+            response = self.request("GET", url, headers=headers)
+            if response.status_code == 200:
+                return response.text
             return None
         except Exception as e:
             print(f"Error getting blob text: {e}")
@@ -466,15 +604,10 @@ class AzCli:
     def get_item_text(self, project: str, repo_id: str, path: str) -> Optional[str]:
 
         try:
-            meta = self.get_item_metadata(project, repo_id, path)
-            if not meta:
-                return None
-
-            object_id = meta.get("objectId")
-            if not object_id:
-                return None
-
-            return self.get_blob_text(project, repo_id, object_id)
+            item = self.git_client.get_item(repository_id=repo_id, path=path, project=project, include_content=True)
+            if item and hasattr(item, "content"):
+                return item.content
+            return None
         except Exception as e:
             print(f"Error getting item text: {e}")
             return None
@@ -482,14 +615,27 @@ class AzCli:
     def _list_teams(self, project: Optional[str] = None) -> List[Dict[str, Any]]:
 
         try:
-            if project:
-                teams = self.team_client.get_teams(project_id=project)
-            else:
+            def _get_paginated_teams(proj_id):
+                teams_list = []
+                top = 100
+                skip = 0
+                while True:
+                    batch = self.team_client.get_teams(project_id=proj_id, top=top, skip=skip)
+                    if not batch:
+                        break
+                    teams_list.extend(batch)
+                    if len(batch) < top:
+                        break
+                    skip += top
+                return teams_list
 
+            if project:
+                teams = _get_paginated_teams(project)
+            else:
                 projects = self.core_client.get_projects()
                 teams = []
                 for proj in projects:
-                    project_teams = self.team_client.get_teams(project_id=proj.name)
+                    project_teams = _get_paginated_teams(proj.name)
                     for team in project_teams:
                         team.project_name = proj.name
                     teams.extend(project_teams)

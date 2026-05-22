@@ -1,6 +1,6 @@
 import sys
 import argparse
-from modules.core import Logger
+from modules.core import Logger, set_logger
 from modules.download import (
     get_download_manager,
     reset_download_manager,
@@ -138,6 +138,14 @@ def _validate_inputs(args: dict):
     url = args.get("u")
     if not url or not url.startswith("https://"):
         raise ValueError("Invalid organization URL format")
+    from urllib.parse import urlparse
+    try:
+        parsed = urlparse(url)
+        hostname = parsed.hostname
+        if not hostname or not (hostname == "dev.azure.com" or hostname.endswith(".visualstudio.com")):
+            raise ValueError("Unauthorized host: organization URL must target dev.azure.com or visualstudio.com")
+    except Exception as e:
+        raise ValueError(f"Invalid organization URL format: {e}")
 
     proj = args.get("p")
     if (
@@ -175,6 +183,7 @@ def _setup_logging_and_download(module: str, args: dict, org_name: str):
     } or args.get("download", False):
         reset_download_manager()
         logger = Logger(org_name=org_name)
+        set_logger(logger)
         download_manager = get_download_manager(org_name=org_name)
         logger.log_command(
             [module]
@@ -189,6 +198,7 @@ def _setup_logging_and_download(module: str, args: dict, org_name: str):
 
 def _authenticate_client(args: dict):
     cred, url = args["credential"], args["u"]
+    proxy = args.get("proxy")
     auth_type = (
         "Azure AD" if not cred else ("PAT" if not cred.startswith("eyJ0") else "JWT")
     )
@@ -196,7 +206,7 @@ def _authenticate_client(args: dict):
 
     try:
         if auth_type == "Azure AD":
-            client = AzCli(url, pat_token=None)
+            client = AzCli(url, pat_token=None, proxy=proxy)
             success, method = client.get_access_token(verify_only=True)
             print(
                 f"[+] Authentication: ({method})"
@@ -209,7 +219,7 @@ def _authenticate_client(args: dict):
                 )
         else:
             print(f"[+] Authentication Using {auth_type}")
-            client = AzCli(url, pat_token=cred)
+            client = AzCli(url, pat_token=cred, proxy=proxy)
         return client
     except Exception as e:
         raise (
@@ -257,6 +267,12 @@ if __name__ == "__main__":
     )
     parser.add_argument("--id", help="Build ID for getbuildlogs module")
     parser.add_argument("-proxy", help="Proxy URL (e.g., socks5://localhost:9090)")
+    parser.add_argument(
+        "-y",
+        "--yes",
+        action="store_true",
+        help="Bypass interactive prompts and confirm actions automatically",
+    )
 
     args = parser.parse_args()
     args_dict = vars(args)
@@ -275,6 +291,7 @@ if __name__ == "__main__":
         sys.exit(1)
     except Exception as e:
         print(f"[-] ERROR: {e}")
+        sys.exit(1)
     finally:
         if download_manager:
             _print_download_summary(download_manager)
